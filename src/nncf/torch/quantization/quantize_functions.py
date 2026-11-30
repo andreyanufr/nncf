@@ -135,9 +135,7 @@ class QuantizeSymmetricTorch(torch.autograd.Function):
 
         output = RQ.Quantize_forward(input_.type(torch.float32), input_low, input_range, levels)
 
-        ctx.save_for_backward(input_, input_low, input_range)
-        ctx.level_low = level_low
-        ctx.level_high = level_high
+        ctx.save_for_backward(input_, scale, input_low, input_range)
         ctx.levels = levels
 
         output = output.reshape(original_shape)
@@ -145,21 +143,14 @@ class QuantizeSymmetricTorch(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        input_, input_low, input_range = ctx.saved_tensors
-        levels = ctx.levels
-        level_low = ctx.level_low
-        level_high = ctx.level_high
-
-        input_shape = input_.shape
+        input_, scale, input_low, input_range = ctx.saved_tensors
         orig_shape = grad_output.shape
-        grad_output = grad_output.reshape(input_shape)
-
-        grad_input, _, grad_scale = RQ.Quantize_backward(
-            grad_output, input_, input_low, input_range, levels, level_low, level_high
-        )
-
-        grad_input = grad_input.reshape(orig_shape)
-        grad_scale = grad_scale.float()
+        grad_output = grad_output.reshape(input_.shape)
+        inside = (input_ >= input_low) & (input_ <= input_low + input_range)
+        grad_input = (grad_output * inside).reshape(orig_shape)
+        output = RQ.Quantize_forward(input_.float(), input_low, input_range, ctx.levels)
+        scale_derivative = (output - torch.where(inside, input_, 0)) / scale
+        grad_scale = (grad_output * scale_derivative).sum_to_size(scale.shape)
         # input, input_shape, scale, level_low, level_high, levels
         return grad_input, None, grad_scale, None, None, None
 

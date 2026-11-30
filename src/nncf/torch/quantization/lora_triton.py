@@ -85,8 +85,8 @@ def _backward_kernel(
     above = values > input_low + input_range
     below = values < input_low
     inside = (~above) & (~below)
-    error = (output - values) * tl.div_rn(1.0, input_range)
-    scale_gradient = gradient * (error * inside + (LEVEL_LOW / LEVEL_HIGH) * below + above)
+    scale_derivative = tl.div_rn(output - tl.where(inside, values, 0), scales)
+    scale_gradient = gradient * scale_derivative
     scale_gradient = tl.sum(tl.where(mask, scale_gradient, 0), axis=1)
     tl.store(grad_input + offsets, gradient * inside, mask)
     tl.store(partial_scale + groups * CHUNKS + tl.program_id(1), scale_gradient, groups < NUM_GROUPS)

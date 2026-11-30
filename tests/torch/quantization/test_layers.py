@@ -136,6 +136,22 @@ def test_symmetric_lora_optimizations(
         torch.testing.assert_close(tensor.grad, expected_grad)
 
 
+@pytest.mark.parametrize("triton_enabled", [False, pytest.param(True, marks=pytest.mark.cuda)])
+def test_symmetric_lora_signed_scale_gradient(monkeypatch: pytest.MonkeyPatch, triton_enabled: bool) -> None:
+    if triton_enabled and not torch.cuda.is_available():
+        pytest.skip("CUDA is required for Triton LoRA quantization")
+    monkeypatch.setenv("NNCF_SYMMETRIC_LORA_TRITON", str(int(triton_enabled)))
+    device = "cuda" if triton_enabled else "cpu"
+    weight = torch.tensor([[-4.0, 0.375, 4.0]] * 2, device=device, requires_grad=True)
+    scale = torch.tensor([[2.0], [-2.0]], device=device, requires_grad=True)
+    output = symmetric_quantize_lora(
+        weight, weight.shape, torch.ones_like(weight[:1]), torch.zeros_like(scale), scale, -4, 3, 8, 1e-16
+    )
+    output.backward(torch.tensor([[1.0, 2.0, 4.0]] * 2, device=device))
+    torch.testing.assert_close(scale.grad, torch.tensor([[2.125], [-3.375]], device=device))
+    torch.testing.assert_close(weight.grad, torch.tensor([[0.0, 2.0, 0.0]] * 2, device=device))
+
+
 def test_symmetric_lora_triton_requires_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NNCF_SYMMETRIC_LORA_TRITON", "1")
     qspec = PTQuantizerSpec(3, QuantizationMode.SYMMETRIC_LORA, True, False, False, (1,), False)

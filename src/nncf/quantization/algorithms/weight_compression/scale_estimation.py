@@ -271,10 +271,15 @@ class ScaleEstimation:
         zero_scale = 0.001
         zero_mask = zero_scale * zero_mask.astype(weight.dtype)
 
+        max_scale = 3.0 * fns.max(fns.abs(scale), axis=-1, keepdims=True)
+
         # iterative rectification of initial scale
         for i in range(initial_steps):
             near_to_ideal_scale = estimate_scales(weight, target, zero_mask, importance)
             near_to_ideal_scale = near_to_ideal_scale * scale_sign
+            # apply only for low-bits 2 and 3
+            if config.bits in [2, 3]:
+                near_to_ideal_scale = fns.clip(near_to_ideal_scale, -max_scale, max_scale)
 
             if not config.is_integer:
                 q_weights_ = float_quantize_dequantize_weight(
