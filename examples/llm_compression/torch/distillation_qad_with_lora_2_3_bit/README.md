@@ -83,6 +83,33 @@ python main.py
 - `--output_dir`: root directory for logs, checkpoints, and exported models
 - `--save_pt`: export a dequantized PyTorch model after training
 
+## Symmetric LoRA kernel optimizations
+
+Two independent environment variables control the symmetric LoRA quantizer used by this example.
+Both default to `0`; only `0` and `1` are accepted.
+
+| Environment variable | Optimization | Requirements |
+| --- | --- | --- |
+| `NNCF_SYMMETRIC_LORA_MEMORY_EFFICIENT=1` | Checkpoint the adapted weights and quantization intermediates instead of retaining them for backward. Recomputes the adapter product during backward, trading compute for lower retained memory. | PyTorch checkpointing; CPU or CUDA. |
+| `NNCF_SYMMETRIC_LORA_TRITON=1` | Fuse adapter addition and fake quantization in forward; fuse straight-through masking and partial scale-gradient reduction in backward. Adapter matrix multiplies still use PyTorch. | Compatible Triton installation, CUDA tensors on one device, FP32 scales, FP32/FP16/BF16 weights and adapters. |
+
+Enable either option separately or combine them:
+
+```bash
+NNCF_SYMMETRIC_LORA_MEMORY_EFFICIENT=1 NNCF_SYMMETRIC_LORA_TRITON=1 python main.py
+```
+
+Triton supports per-tensor, per-output-channel, and last-axis group-wise quantization, including batched weights.
+Non-contiguous weights and scales are copied to contiguous storage at the kernel boundary; strided adapters,
+including active symmetric NLS slices, are handled by PyTorch's matrix multiply. These copies preserve gradients
+but may add memory and runtime overhead. Unsupported quantization layouts, dtypes, devices, or missing Triton
+raise an exception; there is no eager fallback for a requested Triton kernel.
+The example's OpenVINO export automatically disables Triton while working on CPU and restores the previous
+setting afterward, including on failure. Disable Triton explicitly for standalone CPU stripping or dequantized
+PyTorch export. The switches do not
+change checkpoint formats. First-use Triton compilation is not representative of steady-state performance;
+speed and peak-memory benefits depend on tensor shapes and training configuration.
+
 ## Output artifacts
 
 The script writes artifacts under the chosen output directory. For example, with `--output_dir output` and `--bits 3`, it creates:

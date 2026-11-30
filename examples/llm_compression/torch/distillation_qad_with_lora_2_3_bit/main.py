@@ -37,6 +37,7 @@ from transformers import AutoTokenizer
 
 import nncf
 from nncf.common.logging.track_progress import track
+from nncf.common.utils.helpers import set_env_variable
 from nncf.data.dataset import Dataset
 from nncf.parameters import CompressionFormat
 from nncf.parameters import CompressWeightsMode
@@ -132,18 +133,24 @@ def get_pile_10k(num_samples: int, seqlen: int, tokenizer: Any, device: torch.de
 
 
 @torch.no_grad()
-def calc_hiddens(model: nn.Module, dataloader: list[Tensor]) -> list[Tensor]:
+def calc_hiddens(model: nn.Module, dataloader: list[Tensor], batch_size: int = 1) -> list[Tensor]:
     """
     Calculate the hidden states for each input in the dataloader using the given model.
 
     :param model: The model used to calculate the hidden states.
     :param dataloader: The dataloader providing the inputs to the model.
+    :param batch_size: Maximum number of dataloader entries to process in one forward pass.
     :return: A list of hidden states for each input in the dataloader.
     """
+    if batch_size <= 0:
+        msg = "batch_size must be positive."
+        raise ValueError(msg)
     orig_hiddens = []
-    for data in track(dataloader, description="Calculating original hiddens"):
-        model_input = get_model_input(data)
-        orig_hiddens.append(model.model(**model_input).last_hidden_state.cpu())
+    for start in track(range(0, len(dataloader), batch_size), description="Calculating original hiddens"):
+        batch = dataloader[start : start + batch_size]
+        model_input = get_model_input(torch.cat(batch, dim=0))
+        hiddens = model.model(**model_input).last_hidden_state.cpu()
+        orig_hiddens.extend(hiddens.split([data.shape[0] for data in batch], dim=0))
     torch.cuda.empty_cache()
     return orig_hiddens
 
@@ -308,6 +315,7 @@ def extract_causal_lm_from_visual(model: nn.Module) -> nn.Module:
 
 
 @torch.no_grad()
+@set_env_variable("NNCF_SYMMETRIC_LORA_TRITON", "0")
 def export_to_openvino(
     pretrained: str,
     ckpt_file: Path,
@@ -885,7 +893,7 @@ def main(argv) -> float:
     orig_hiddens = None
     if not is_ptq:
         # Pre-compute hiddens of teacher model for distillation loss.
-        orig_hiddens = calc_hiddens(model, train_loader)
+        orig_hiddens = calc_hiddens(model, train_loader, args.microbatch_size)
 
     save_model_state = not args.basic_init or args.equalize_mlp
     # Create or load model to tune with Fake Quantizers and absorbable LoRA adapters.
