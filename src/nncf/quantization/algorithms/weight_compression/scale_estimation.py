@@ -278,7 +278,7 @@ class ScaleEstimation:
             near_to_ideal_scale = estimate_scales(weight, target, zero_mask, importance)
             near_to_ideal_scale = near_to_ideal_scale * scale_sign
             # apply only for low-bits 2 and 3
-            if config.bits in [2, 3]:
+            if config.num_bits in [2, 3]:
                 near_to_ideal_scale = fns.clip(near_to_ideal_scale, -max_scale, max_scale)
 
             if not config.is_integer:
