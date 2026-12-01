@@ -10,6 +10,7 @@
 # limitations under the License.
 
 from pathlib import Path
+from unittest.mock import patch
 
 import openvino as ov
 import pytest
@@ -255,27 +256,68 @@ def test_invalid_lora_rank():
         )
 
 
+@pytest.mark.parametrize("cache_svd", [False, True])
+def test_fq_lora_svd_cache(cache_svd: bool) -> None:
+    class LinearStack(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 8), torch.nn.Linear(8, 4))
+
+        def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+            return self.layers(inputs)
+
+    with patch.object(torch.linalg, "svd", wraps=torch.linalg.svd) as svd:
+        compressed_model = compress_weights(
+            LinearStack(),
+            dataset=Dataset([torch.ones(1, 8)]),
+            group_size=4,
+            all_layers=True,
+            mode=CompressWeightsMode.INT4_SYM,
+            compression_format=CompressionFormat.FQ_LORA,
+            advanced_parameters=AdvancedCompressionParameters(lora_adapter_rank=2, lora_cache_svd=cache_svd),
+        )
+    assert svd.call_count == (2 if cache_svd else 3)
+    if cache_svd:
+        first, second = [
+            module
+            for module in compressed_model.modules()
+            if isinstance(module, LoraMixin) and module.lora_B.shape[0] == 8
+        ]
+        for name in (LoraMixin.LORA_A_PARAM_NAME, LoraMixin.LORA_B_PARAM_NAME):
+            left, right = getattr(first, name), getattr(second, name)
+            assert torch.equal(left, right)
+            assert left.data_ptr() != right.data_ptr()
+
+
+@pytest.mark.parametrize("skip_svd", [False, True])
 @pytest.mark.parametrize("transposed_weight", (False, True), ids=("native_weight", "transposed_weight"))
-def test_fq_lora_grouped_matmul(transposed_weight):
+def test_fq_lora_grouped_matmul(transposed_weight: bool, skip_svd: bool) -> None:
     rank = 2
     model = GroupedMatMulModel(transposed_weight=transposed_weight)
     example_input = torch.ones(model.INPUT_SHAPE, dtype=model.INPUT_DTYPE)
     wrapped_model = wrap_model(model, example_input=example_input, trace_parameters=True)
 
-    compressed_model = compress_weights(
-        wrapped_model,
-        mode=CompressWeightsMode.INT4_SYM,
-        group_size=4,
-        all_layers=True,
-        compression_format=CompressionFormat.FQ_LORA,
-        advanced_parameters=AdvancedCompressionParameters(lora_adapter_rank=rank),
-    )
+    with patch.object(torch.linalg, "svd", wraps=torch.linalg.svd) as svd:
+        compressed_model = compress_weights(
+            wrapped_model,
+            mode=CompressWeightsMode.INT4_SYM,
+            group_size=4,
+            all_layers=True,
+            compression_format=CompressionFormat.FQ_LORA,
+            advanced_parameters=AdvancedCompressionParameters(
+                lora_adapter_rank=rank, lora_cache_svd=True, lora_skip_svd_3d=skip_svd
+            ),
+        )
+    assert svd.call_count == (0 if skip_svd else 1)
 
     num_groups, c_in, c_out = GroupedMatMulModel.NUM_GROUPS, GroupedMatMulModel.C_IN, GroupedMatMulModel.C_OUT
     out_features, in_features = (c_out, c_in) if transposed_weight else (c_in, c_out)
     quantizer = next(module for module in compressed_model.modules() if isinstance(module, LoraMixin))
     assert quantizer.lora_A.shape == (num_groups, rank, in_features)
     assert quantizer.lora_B.shape == (num_groups, out_features, rank)
+    if skip_svd:
+        assert torch.all(quantizer.lora_B == 1e-4)
+        assert torch.count_nonzero(quantizer.lora_A) == 0
 
 
 @pytest.mark.parametrize("all_layers", [True, False])

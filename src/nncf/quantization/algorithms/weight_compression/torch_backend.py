@@ -255,6 +255,8 @@ class PTWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
         compression_format: CompressionFormat,
         lora_adapter_rank: int,
         is_all_8bit: bool,
+        svd_cache: dict[tuple[int, ...], tuple[torch.Tensor, torch.Tensor]] | None = None,
+        skip_svd_3d: bool = False,
     ) -> PTTransformationCommand:
         """
         Creates a fake quantization insertion command for the given compressed weight.
@@ -326,18 +328,23 @@ class PTWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
                 )
             quantizer = quantizer_cls(quantizer_spec, lora_spec)
             lora_dtype = quantizer.lora_A.dtype
-            svd_residual = torch.rand(weight_shape).to(device) * scale / 100  # value on [0,1] * (1/100 of quant size)
-            stable_add = 1e-4 * torch.eye(
-                *orig_weight_shape[-2:],
-                device=device,
-                dtype=svd_residual.dtype,
-            )
-            # avoid ill-conditioned matrices by adding a small identity matrix to the residual
-            svd_residual = svd_residual.reshape(orig_weight_shape) + stable_add
-
-            B, A = PTWeightCompressionAlgoBackend.init_lora_adapters(svd_residual, rank=lora_adapter_rank)
-            quantizer.lora_A = torch.nn.Parameter(A.type(dtype=lora_dtype))
-            quantizer.lora_B = torch.nn.Parameter(B.type(dtype=lora_dtype))
+            if skip_svd_3d and len(orig_weight_shape) == 3:
+                B = torch.full_like(quantizer.lora_B, 1e-4, device=device)
+                A = torch.zeros_like(quantizer.lora_A, device=device)
+            elif svd_cache is not None and orig_weight_shape in svd_cache:
+                cached_B, cached_A = svd_cache[orig_weight_shape]
+                B = cached_B.to(device=device, copy=True)
+                A = cached_A.to(device=device, copy=True)
+            else:
+                svd_residual = torch.rand(weight_shape).to(device) * scale / 100
+                stable_add = 1e-4 * torch.eye(*orig_weight_shape[-2:], device=device, dtype=svd_residual.dtype)
+                svd_residual = svd_residual.reshape(orig_weight_shape) + stable_add
+                B, A = PTWeightCompressionAlgoBackend.init_lora_adapters(svd_residual, rank=lora_adapter_rank)
+                B, A = B.to(lora_dtype), A.to(lora_dtype)
+                if svd_cache is not None:
+                    svd_cache[orig_weight_shape] = B.detach(), A.detach()
+            quantizer.lora_A = torch.nn.Parameter(A)
+            quantizer.lora_B = torch.nn.Parameter(B)
         else:
             quantizer = quantizer_cls(quantizer_spec)
 
@@ -453,6 +460,7 @@ class PTWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
         model = model.model
 
         transformation_layout = TransformationLayout()
+        svd_cache = {} if advanced_parameters.lora_cache_svd else None
 
         is_all_8bit = all(
             wc_params.compression_config.num_bits == 8
@@ -491,7 +499,8 @@ class PTWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
             else:
                 rank = advanced_parameters.lora_adapter_rank
                 command = self.get_fq_insertion_command(
-                    compressed_weight, wc_params, weight.shape, compression_format, rank, is_all_8bit
+                    compressed_weight, wc_params, weight.shape, compression_format, rank, is_all_8bit,
+                    svd_cache=svd_cache, skip_svd_3d=advanced_parameters.lora_skip_svd_3d,
                 )
             transformation_layout.register(command)
 

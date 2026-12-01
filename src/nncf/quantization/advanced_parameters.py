@@ -437,6 +437,9 @@ class AdvancedCompressionParameters:
     :type codebook: TTensor
     :param adaptive_codebook_params: Advanced parameters for adaptive codebook estimation.
     :type adaptive_codebook_params: AdvancedAdaptiveCodebookParameters
+    :param lora_cache_svd: For Torch fake quantizers with LoRA, reuse the first layer's SVD factors for
+        weights of the same shape during compression, even if their quantization scales differ.
+    :param lora_skip_svd_3d: For 3D Torch weights, initialize LoRA B to 1e-4 and A to zero instead of using SVD.
     """
 
     statistics_path: str | None = None
@@ -454,6 +457,8 @@ class AdvancedCompressionParameters:
     adaptive_codebook_params: AdvancedAdaptiveCodebookParameters = field(
         default_factory=AdvancedAdaptiveCodebookParameters
     )
+    lora_cache_svd: bool = False
+    lora_skip_svd_3d: bool = False
 
 
 @api(canonical_alias="nncf.ScopedConfig")

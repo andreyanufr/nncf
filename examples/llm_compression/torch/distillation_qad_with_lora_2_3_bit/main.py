@@ -427,6 +427,8 @@ def get_argument_parser() -> argparse.ArgumentParser:
         "start from scratch by post-training weight compression initialization.",
     )
     parser.add_argument("--lora_rank", type=int, default=256, help="Rank of lora adapters")
+    parser.add_argument("--lora_cache_svd", action="store_true", help="Reuse LoRA SVD factors by weight shape.")
+    parser.add_argument("--lora_skip_svd_3d", action="store_true", help="Initialize 3D LoRA weights without SVD.")
     parser.add_argument("--group_size", type=int, default=128, help="Group size for weight quantization.")
     parser.add_argument(
         "--basic_init",
@@ -852,6 +854,8 @@ def main(argv) -> float:
     compression_config["advanced_parameters"] = AdvancedCompressionParameters(
         awq_params=AdvancedAWQParameters(prefer_data_aware_scaling=not args.basic_init),
         lora_adapter_rank=args.lora_rank,
+        lora_cache_svd=args.lora_cache_svd,
+        lora_skip_svd_3d=args.lora_skip_svd_3d,
     )
     # Configure output and log files.
     output_dir = Path(args.output_dir)
