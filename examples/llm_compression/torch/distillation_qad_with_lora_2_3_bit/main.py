@@ -856,6 +856,7 @@ def main(argv) -> float:
         lora_adapter_rank=args.lora_rank,
         lora_cache_svd=args.lora_cache_svd,
         lora_skip_svd_3d=args.lora_skip_svd_3d,
+        lora_preserve_zeros=True,
     )
     # Configure output and log files.
     output_dir = Path(args.output_dir)
@@ -903,6 +904,11 @@ def main(argv) -> float:
     # Create or load model to tune with Fake Quantizers and absorbable LoRA adapters.
     if args.resume and ckpt_file.exists():
         model = load_checkpoint(model, ckpt_file)
+        if any(
+            isinstance(module, SymmetricLoraQuantizer) and module.keep_mask is None
+            for _, module in get_hook_storage(model).named_hooks()
+        ):
+            raise ValueError("Checkpoint lacks the initial compressed-weight mask. Start a fresh run in a new output directory.")
     else:
         if args.equalize_mlp:
             n_eq = equalize_down_proj(model, use_align_scale=True)
@@ -913,7 +919,7 @@ def main(argv) -> float:
         save_checkpoint(model, ckpt_file, model_state=save_model_state)
     fq_lr = args.lr / 10
     weight_decay = args.lr
-    param_to_train = set_trainable(model, lora_lr=args.lr, fq_lr=fq_lr)
+    param_to_train = set_trainable(model, lora_lr=3 * args.lr, fq_lr=fq_lr)
     opt = torch.optim.AdamW(param_to_train, weight_decay=weight_decay)
 
     # Run tuning with distillation loss and validation after each epoch.

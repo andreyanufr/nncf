@@ -24,6 +24,7 @@ from nncf.torch.quantization.layers import PTLoraSpec
 from nncf.torch.quantization.layers import PTQuantizerSpec
 from nncf.torch.quantization.layers import SymmetricLoraQuantizer
 from nncf.torch.quantization.quantize_functions import _triton_symmetric_quantize_lora
+from nncf.torch.quantization.quantize_functions import compress_zero_mask
 from nncf.torch.quantization.quantize_functions import symmetric_quantize_lora
 
 
@@ -150,6 +151,80 @@ def test_symmetric_lora_signed_scale_gradient(monkeypatch: pytest.MonkeyPatch, t
     output.backward(torch.tensor([[1.0, 2.0, 4.0]] * 2, device=device))
     torch.testing.assert_close(scale.grad, torch.tensor([[2.125], [-3.375]], device=device))
     torch.testing.assert_close(weight.grad, torch.tensor([[0.0, 2.0, 0.0]] * 2, device=device))
+
+
+@pytest.mark.parametrize("triton_enabled", [False, pytest.param(True, marks=pytest.mark.cuda)])
+def test_multiplicative_lora(monkeypatch: pytest.MonkeyPatch, triton_enabled: bool) -> None:
+    if triton_enabled and not torch.cuda.is_available():
+        pytest.skip("CUDA is required for Triton LoRA quantization")
+    monkeypatch.setenv("NNCF_SYMMETRIC_LORA_TRITON", str(int(triton_enabled)))
+    device = "cuda" if triton_enabled else "cpu"
+    weight = torch.tensor([[-2.0, 0.0, 2.0]], device=device)
+    qspec = PTQuantizerSpec(4, QuantizationMode.SYMMETRIC_LORA, True, False, False, (1,), False)
+    quantizer = SymmetricLoraQuantizer(qspec, PTLoraSpec(1, [1, 3], [1, 3])).to(device)
+    assert "multiplicative" not in quantizer.get_config()
+    quantizer.enable_multiplicative_lora()
+    with torch.no_grad():
+        quantizer.scale.fill_(4)
+        quantizer.lora_A.fill_(1)
+    output = quantizer(weight)
+    torch.testing.assert_close(output, weight)
+    output.square().sum().backward()
+    torch.testing.assert_close(quantizer.lora_B.grad, torch.full_like(quantizer.lora_B, 8))
+    for logit, gain in ((100, 1.5), (-100, 0.5)):
+        with torch.no_grad():
+            quantizer.lora_B.fill_(logit)
+        torch.testing.assert_close(quantizer(weight), weight * gain)
+    restored = SymmetricLoraQuantizer.from_config(quantizer.get_config()).to(device)
+    restored.load_state_dict(quantizer.state_dict())
+    torch.testing.assert_close(restored(weight), quantizer(weight))
+
+
+@pytest.mark.parametrize("triton_enabled", [False, pytest.param(True, marks=pytest.mark.cuda)])
+def test_symmetric_lora_preserves_compressed_zeros(monkeypatch: pytest.MonkeyPatch, triton_enabled: bool) -> None:
+    if triton_enabled and not torch.cuda.is_available():
+        pytest.skip("CUDA is required for Triton LoRA quantization")
+    monkeypatch.setenv("NNCF_SYMMETRIC_LORA_TRITON", str(int(triton_enabled)))
+    device = "cuda" if triton_enabled else "cpu"
+    weight = torch.tensor([[0.2, 1.0, -0.2, -1.0]], device=device)
+    qspec = PTQuantizerSpec(3, QuantizationMode.SYMMETRIC_LORA, True, False, False, (1, 2, 1), False)
+    quantizer = SymmetricLoraQuantizer(qspec, PTLoraSpec(1, [1, 4], [1, 2, 2]), multiplicative=False).to(device)
+    with torch.no_grad():
+        quantizer.scale.copy_(weight.new_tensor([[[4.0], [-4.0]]]))
+        initial = quantizer(weight)
+        quantizer.keep_mask = compress_zero_mask(initial)
+        assert quantizer.keep_mask.nbytes == 1
+        quantizer.scale.mul_(0.5)
+        quantizer.lora_B.fill_(1)
+    output = quantizer(weight)
+    torch.testing.assert_close(output, weight.new_tensor([[0.0, 1.5, 0.0, 0.0]]))
+    output[initial == 0].sum().backward()
+    for adapter in quantizer.get_adapters().values():
+        torch.testing.assert_close(adapter.grad, torch.zeros_like(adapter))
+    restored = SymmetricLoraQuantizer.from_config(quantizer.get_config()).to(device)
+    restored.load_state_dict(quantizer.state_dict())
+    torch.testing.assert_close(restored(weight), output)
+
+
+@pytest.mark.parametrize("spacing,expected_bytes", [(1, 126), (200, 24), (0, 0)])
+def test_load_legacy_lora_keep_mask(spacing: int, expected_bytes: int) -> None:
+    weight = torch.ones(1, 1003)
+    keep = torch.ones_like(weight, dtype=torch.bool)
+    if spacing:
+        keep[:, ::spacing] = False
+    spec = PTQuantizerSpec(3, QuantizationMode.SYMMETRIC_LORA, True, False, False, (1,), False)
+    quantizer = SymmetricLoraQuantizer(spec, PTLoraSpec(1, weight.shape, weight.shape), False, True)
+    state = quantizer.state_dict()
+    state["keep_mask"] = keep
+    quantizer.load_state_dict(state)
+    assert quantizer.keep_mask.nbytes == expected_bytes
+    with torch.no_grad():
+        quantizer.scale.fill_(4)
+    weight.requires_grad_()
+    output = quantizer(weight)
+    torch.testing.assert_close(output, weight * keep)
+    output.sum().backward()
+    torch.testing.assert_close(weight.grad, keep.float())
 
 
 def test_symmetric_lora_triton_requires_cuda(monkeypatch: pytest.MonkeyPatch) -> None:

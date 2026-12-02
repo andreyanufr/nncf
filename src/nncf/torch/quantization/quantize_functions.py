@@ -311,6 +311,55 @@ def asymmetric_quantize_lora(
     )
 
 
+def compress_zero_mask(codes: torch.Tensor) -> torch.Tensor:
+    """Store zero positions as flat int32 indices or a bitmap, whichever takes fewer bytes."""
+    flat = codes.reshape(-1)
+    size = flat.numel()
+    byte_count = (size + 7) // 8
+    zero_count = size - torch.count_nonzero(flat).item()
+    if size <= torch.iinfo(torch.int32).max and 4 * zero_count <= byte_count:
+        return torch.nonzero(flat == 0).flatten().int()
+    bitmap = torch.zeros(byte_count, dtype=torch.uint8, device=codes.device)
+    for bit in range(8):
+        zeros = flat[bit::8] == 0
+        bitmap[: zeros.numel()].bitwise_or_(zeros.to(torch.uint8) << bit)
+    return bitmap
+
+
+def _zero_masked_entries(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    result = values.clone(memory_format=torch.contiguous_format)
+    flat = result.view(-1)
+    if mask.dtype == torch.int32:
+        flat.index_fill_(0, mask.long(), 0)
+    else:
+        for bit in range(8):
+            entries = flat[bit::8]
+            entries.masked_fill_((mask[: entries.numel()] & (1 << bit)) != 0, 0)
+    return result
+
+
+class ApplyCompressedZeroMask(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(mask)
+        return _zero_masked_entries(values, mask)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+        (mask,) = ctx.saved_tensors
+        return _zero_masked_entries(grad_output, mask), None
+
+
+def _symmetric_lora_update(
+    weight: torch.Tensor, lora_a: torch.Tensor, lora_b: torch.Tensor, multiplicative: bool
+) -> torch.Tensor:
+    delta = lora_b @ lora_a
+    if multiplicative:
+        relative_update = 0.5 * torch.tanh(delta.float() / lora_a.shape[-2] ** 0.5)
+        return weight * relative_update
+    return delta
+
+
 def _symmetric_quantize_lora_impl(
     input_: torch.Tensor,
     input_shape: tuple[int, ...],
@@ -321,9 +370,13 @@ def _symmetric_quantize_lora_impl(
     level_high: int,
     levels: int,
     eps: float,
+    multiplicative: bool = False,
+    keep_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     scale_safe = torch.where(torch.abs(scale) < eps, eps, scale)
-    adapted_input = (input_ + lora_b @ lora_a).type(input_.dtype)
+    adapted_input = (input_ + _symmetric_lora_update(input_, lora_a, lora_b, multiplicative)).type(input_.dtype)
+    if keep_mask is not None:
+        adapted_input = ApplyCompressedZeroMask.apply(adapted_input, keep_mask)
     return QuantizeSymmetricTorch.apply(adapted_input, input_shape, scale_safe, level_low, level_high, levels)
 
 
@@ -345,7 +398,10 @@ def _triton_symmetric_quantize_lora() -> Callable[..., torch.Tensor]:
     return module.symmetric_quantize_lora_triton
 
 
-def symmetric_quantize_lora(input_, input_shape, A, B, scale, level_low, level_high, levels, eps, skip: bool = False):
+def symmetric_quantize_lora(
+    input_, input_shape, A, B, scale, level_low, level_high, levels, eps, skip: bool = False,
+    multiplicative: bool = False, keep_mask: torch.Tensor | None = None,
+):
     if has_torch_function_unary(input_):
         return handle_torch_function(
             symmetric_quantize_lora,
@@ -360,6 +416,8 @@ def symmetric_quantize_lora(input_, input_shape, A, B, scale, level_low, level_h
             levels,
             eps,
             skip,
+            multiplicative,
+            keep_mask,
         )
     if skip:
         return input_
@@ -371,7 +429,7 @@ def symmetric_quantize_lora(input_, input_shape, A, B, scale, level_low, level_h
             msg = "NNCF_SYMMETRIC_LORA_TRITON=1 requires CUDA tensors."
             raise RuntimeError(msg)
         quantize = _triton_symmetric_quantize_lora()
-    args = (input_, tuple(input_shape), A, B, scale, level_low, level_high, levels, eps)
+    args = (input_, tuple(input_shape), A, B, scale, level_low, level_high, levels, eps, multiplicative, keep_mask)
     if memory_efficient and torch.is_grad_enabled():
         return checkpoint(quantize, *args, use_reentrant=False, preserve_rng_state=False)
     return quantize(*args)

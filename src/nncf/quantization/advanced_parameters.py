@@ -440,6 +440,7 @@ class AdvancedCompressionParameters:
     :param lora_cache_svd: For Torch fake quantizers with LoRA, reuse the first layer's SVD factors for
         weights of the same shape during compression, even if their quantization scales differ.
     :param lora_skip_svd_3d: For 3D Torch weights, initialize LoRA B to 1e-4 and A to zero instead of using SVD.
+    :param lora_preserve_zeros: Use additive Torch symmetric LoRA with initially zero integer codes masked out.
     """
 
     statistics_path: str | None = None
@@ -459,6 +460,7 @@ class AdvancedCompressionParameters:
     )
     lora_cache_svd: bool = False
     lora_skip_svd_3d: bool = False
+    lora_preserve_zeros: bool = False
 
 
 @api(canonical_alias="nncf.ScopedConfig")

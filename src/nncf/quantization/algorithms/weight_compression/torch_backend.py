@@ -76,6 +76,7 @@ from nncf.torch.quantization.layers import PTLoraNLSSpec
 from nncf.torch.quantization.layers import PTLoraSpec
 from nncf.torch.quantization.layers import PTQuantizerSpec
 from nncf.torch.quantization.layers import SQMultiply
+from nncf.torch.quantization.quantize_functions import compress_zero_mask
 
 
 class PTWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
@@ -257,6 +258,7 @@ class PTWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
         is_all_8bit: bool,
         svd_cache: dict[tuple[int, ...], tuple[torch.Tensor, torch.Tensor]] | None = None,
         skip_svd_3d: bool = False,
+        preserve_zeros: bool = False,
     ) -> PTTransformationCommand:
         """
         Creates a fake quantization insertion command for the given compressed weight.
@@ -326,9 +328,16 @@ class PTWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
                     orig_weight_shape=orig_weight_shape,
                     weight_shape=weight_shape,
                 )
-            quantizer = quantizer_cls(quantizer_spec, lora_spec)
+            if preserve_zeros and schema in (QuantizationScheme.SYMMETRIC_LORA, QuantizationScheme.SYMMETRIC_LORA_NLS):
+                quantizer = quantizer_cls(quantizer_spec, lora_spec, multiplicative=False)
+                quantizer.keep_mask = compress_zero_mask(compressed_weight.tensor.data)
+            else:
+                quantizer = quantizer_cls(quantizer_spec, lora_spec)
             lora_dtype = quantizer.lora_A.dtype
-            if skip_svd_3d and len(orig_weight_shape) == 3:
+            if getattr(quantizer, "multiplicative", False):
+                B = quantizer.lora_B.detach().to(device)
+                A = quantizer.lora_A.detach().to(device)
+            elif skip_svd_3d and len(orig_weight_shape) == 3:
                 B = torch.full_like(quantizer.lora_B, 1e-4, device=device)
                 A = torch.zeros_like(quantizer.lora_A, device=device)
             elif svd_cache is not None and orig_weight_shape in svd_cache:
@@ -501,6 +510,7 @@ class PTWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
                 command = self.get_fq_insertion_command(
                     compressed_weight, wc_params, weight.shape, compression_format, rank, is_all_8bit,
                     svd_cache=svd_cache, skip_svd_3d=advanced_parameters.lora_skip_svd_3d,
+                    preserve_zeros=advanced_parameters.lora_preserve_zeros,
                 )
             transformation_layout.register(command)
 

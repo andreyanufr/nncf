@@ -18,6 +18,9 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.cuda import libdevice
 
+from nncf.torch.quantization.quantize_functions import ApplyCompressedZeroMask
+from nncf.torch.quantization.quantize_functions import _symmetric_lora_update
+
 
 @triton.jit
 def _quantize(values, scale, LEVEL_LOW: tl.constexpr, LEVEL_HIGH: tl.constexpr, LEVELS: tl.constexpr):
@@ -37,6 +40,8 @@ def _forward_kernel(
     scale,
     adapted,
     output,
+    bitmap,
+    HAS_BITMAP: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     LEVEL_LOW: tl.constexpr,
@@ -52,6 +57,9 @@ def _forward_kernel(
     original = tl.load(weight + offsets, mask, other=0).to(tl.float32)
     update = tl.load(delta + offsets, mask, other=0).to(tl.float32)
     values = (original + update).to(weight.dtype.element_ty).to(tl.float32)
+    if HAS_BITMAP:
+        bits = tl.load(bitmap + offsets // 8, mask, other=0)
+        values = tl.where(((bits >> (offsets % 8)) & 1) != 0, 0.0, values)
     scales = tl.load(scale + groups, groups < NUM_GROUPS, other=1)[:, None]
     result, _, _ = _quantize(values, scales, LEVEL_LOW, LEVEL_HIGH, LEVELS)
     tl.store(adapted + offsets, values, mask)
@@ -65,6 +73,8 @@ def _backward_kernel(
     scale,
     grad_input,
     partial_scale,
+    bitmap,
+    HAS_BITMAP: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     CHUNKS: tl.constexpr,
@@ -80,6 +90,9 @@ def _backward_kernel(
     mask = (groups[:, None] < NUM_GROUPS) & (columns[None, :] < GROUP_SIZE)
     values = tl.load(adapted + offsets, mask, other=0).to(tl.float32)
     gradient = tl.load(grad_output + offsets, mask, other=0).to(tl.float32)
+    if HAS_BITMAP:
+        bits = tl.load(bitmap + offsets // 8, mask, other=0)
+        gradient = tl.where(((bits >> (offsets % 8)) & 1) != 0, 0.0, gradient)
     scales = tl.load(scale + groups, groups < NUM_GROUPS, other=1)[:, None]
     output, input_low, input_range = _quantize(values, scales, LEVEL_LOW, LEVEL_HIGH, LEVELS)
     above = values > input_low + input_range
@@ -103,6 +116,7 @@ class _SymmetricLoraTriton(torch.autograd.Function):
         level_low: int,
         level_high: int,
         levels: int,
+        bitmap: torch.Tensor | None,
     ) -> torch.Tensor:
         num_groups = weight.numel() // group_size
         block = min(1024, triton.next_power_of_2(group_size))
@@ -117,6 +131,8 @@ class _SymmetricLoraTriton(torch.autograd.Function):
                 scale,
                 adapted,
                 output,
+                bitmap if bitmap is not None else scale,
+                bitmap is not None,
                 group_size,
                 num_groups,
                 level_low,
@@ -126,7 +142,7 @@ class _SymmetricLoraTriton(torch.autograd.Function):
                 block,
                 enable_fp_fusion=False,
             )
-        ctx.save_for_backward(adapted, scale)
+        ctx.save_for_backward(adapted, scale, bitmap)
         ctx.kernel_args = (group_size, num_groups, chunks, level_low, level_high, levels, rows, block)
         ctx.delta_dtype = delta.dtype
         return output
@@ -134,7 +150,7 @@ class _SymmetricLoraTriton(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[Any, ...]:
-        adapted, scale = ctx.saved_tensors
+        adapted, scale, bitmap = ctx.saved_tensors
         group_size, num_groups, chunks, level_low, level_high, levels, rows, block = ctx.kernel_args
         grad_input = torch.empty_like(adapted)
         partial_scale = torch.empty((num_groups, chunks), device=scale.device, dtype=torch.float32)
@@ -145,6 +161,8 @@ class _SymmetricLoraTriton(torch.autograd.Function):
                 scale,
                 grad_input,
                 partial_scale,
+                bitmap if bitmap is not None else scale,
+                bitmap is not None,
                 group_size,
                 num_groups,
                 chunks,
@@ -156,7 +174,7 @@ class _SymmetricLoraTriton(torch.autograd.Function):
                 enable_fp_fusion=False,
             )
         grad_scale = (partial_scale.sum(dim=1) if chunks > 1 else partial_scale).reshape(scale.shape)
-        return grad_input, grad_input.to(ctx.delta_dtype), grad_scale, None, None, None, None
+        return grad_input, grad_input.to(ctx.delta_dtype), grad_scale, None, None, None, None, None
 
 
 def symmetric_quantize_lora_triton(
@@ -169,6 +187,8 @@ def symmetric_quantize_lora_triton(
     level_high: int,
     levels: int,
     eps: float,
+    multiplicative: bool = False,
+    keep_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply fused symmetric LoRA fake quantization with the reference straight-through gradient."""
     tensors = (weight, lora_a, lora_b, scale)
@@ -193,10 +213,16 @@ def symmetric_quantize_lora_triton(
         msg = "Triton LoRA quantization requires per-tensor scales or contiguous last-axis quantization groups."
         raise RuntimeError(msg)
     scale_safe = torch.where(torch.abs(scale) < eps, eps, scale)
-    delta = lora_b @ lora_a
+    delta = _symmetric_lora_update(weight, lora_a, lora_b, multiplicative)
     if delta.shape != weight.shape:
         msg = "Triton LoRA quantization requires the adapter product to have the same shape as the weights."
         raise RuntimeError(msg)
+    if keep_mask is not None and keep_mask.dtype == torch.int32:
+        if keep_mask.numel():
+            weight = ApplyCompressedZeroMask.apply(weight, keep_mask)
+            delta = ApplyCompressedZeroMask.apply(delta, keep_mask)
+        keep_mask = None
     return _SymmetricLoraTriton.apply(
-        weight.contiguous(), delta.contiguous(), scale_safe.contiguous(), group_size, level_low, level_high, levels
+        weight.contiguous(), delta.contiguous(), scale_safe.contiguous(), group_size, level_low, level_high, levels,
+        keep_mask,
     )

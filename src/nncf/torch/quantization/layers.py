@@ -41,6 +41,7 @@ from nncf.torch.quantization.quantize_functions import ExportQuantizeToONNXQuant
 from nncf.torch.quantization.quantize_functions import TuneRange
 from nncf.torch.quantization.quantize_functions import asymmetric_quantize
 from nncf.torch.quantization.quantize_functions import asymmetric_quantize_lora
+from nncf.torch.quantization.quantize_functions import compress_zero_mask
 from nncf.torch.quantization.quantize_functions import decompress_asymmetric
 from nncf.torch.quantization.quantize_functions import decompress_symmetric
 from nncf.torch.quantization.quantize_functions import get_scale_zp_from_input_low_input_high
@@ -1130,9 +1131,33 @@ class AsymmetricLoraNLSQuantizer(AsymmetricLoraQuantizer, LoraNLSMixin):
 
 @QUANTIZATION_MODULES.register(QuantizationMode.SYMMETRIC_LORA)
 class SymmetricLoraQuantizer(SymmetricQuantizer, LoraMixin):
-    def __init__(self, qspec: PTQuantizerSpec, lspec: PTLoraSpec):
+    def __init__(
+        self, qspec: PTQuantizerSpec, lspec: PTLoraSpec, multiplicative: bool = False, preserve_zeros: bool = False
+    ):
         super().__init__(qspec)
         self.init_lora(lspec)
+        self.register_buffer("keep_mask", torch.empty(0, dtype=torch.int32) if preserve_zeros else None)
+        self.register_load_state_dict_pre_hook(self._prepare_mask_buffer)
+        self.multiplicative = False
+        if multiplicative:
+            self.enable_multiplicative_lora()
+
+    @staticmethod
+    def _prepare_mask_buffer(module, state_dict, prefix, *args) -> None:
+        key = prefix + "keep_mask"
+        if module.keep_mask is None or key not in state_dict:
+            return
+        mask = state_dict[key]
+        if mask.dtype == torch.bool:
+            mask = state_dict[key] = compress_zero_mask(mask)
+        module.keep_mask = torch.empty_like(mask, device=module.keep_mask.device)
+
+    @torch.no_grad()
+    def enable_multiplicative_lora(self) -> None:
+        """Switch to a bounded relative weight update and reset the adapters to an identity multiplier."""
+        self.lora_A.normal_(std=self.lora_A.shape[-1] ** -0.5)
+        self.lora_B.zero_()
+        self.multiplicative = True
 
     def quantize(self, x, execute_traced_op_as_identity: bool = False):
         # TODO(AlexanderDokuchaev): remove within new tracing (ticket-163869)
@@ -1150,6 +1175,8 @@ class SymmetricLoraQuantizer(SymmetricQuantizer, LoraMixin):
             self.levels,
             self.eps,
             skip=execute_traced_op_as_identity,
+            multiplicative=self.multiplicative,
+            keep_mask=self.keep_mask,
         )
 
     def enable_gradients(self) -> None:
@@ -1166,13 +1193,18 @@ class SymmetricLoraQuantizer(SymmetricQuantizer, LoraMixin):
         return params
 
     def get_config(self) -> dict[str, Any]:
-        return {"qspec": super().get_config(), "lspec": self._lspec.get_state()}
+        config = {"qspec": super().get_config(), "lspec": self._lspec.get_state()}
+        if self.multiplicative:
+            config["multiplicative"] = True
+        if self.keep_mask is not None:
+            config["preserve_zeros"] = True
+        return config
 
     @classmethod
     def from_config(cls, state) -> "SymmetricLoraQuantizer":
         qspec = PTQuantizerSpec.from_state(state["qspec"])
         lspec = PTLoraSpec.from_state(state["lspec"])
-        return cls(qspec, lspec)
+        return cls(qspec, lspec, state.get("multiplicative", False), state.get("preserve_zeros", False))
 
 
 @QUANTIZATION_MODULES.register(QuantizationMode.SYMMETRIC_LORA_NLS)
@@ -1194,13 +1226,15 @@ class SymmetricLoraNLSQuantizer(SymmetricLoraQuantizer, LoraNLSMixin):
             self.levels,
             self.eps,
             skip=execute_traced_op_as_identity,
+            multiplicative=self.multiplicative,
+            keep_mask=self.keep_mask,
         )
 
     @classmethod
     def from_config(cls, state) -> "SymmetricLoraNLSQuantizer":
         qspec = PTQuantizerSpec.from_state(state["qspec"])
         lspec = PTLoraNLSSpec.from_state(state["lspec"])
-        return cls(qspec, lspec)
+        return cls(qspec, lspec, state.get("multiplicative", False), state.get("preserve_zeros", False))
 
 
 def get_per_channel_scale_shape(input_shape, is_weights, channel_idx: int | None = None) -> list[int]:
