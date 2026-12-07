@@ -86,6 +86,8 @@ class CompressWeightsMode(StrEnum):
     :param MXFP4: MX-compliant FP4 format with E2M1 values sharing group-level E8M0 scale. The size of group is 32.
     :param MXFP8_E4M3: MX-compliant FP8 format with E4M3 values sharing group-level E8M0 scale. The size of group is 32.
     :param FP8_E4M3: A FP8 format with E4M3 values sharing group-level fp16 scale.
+    :param FP8_E4M3_BLOCKWISE: E4M3 weights sharing one FP16 scale per 128x128 tile of the last two dimensions
+        (OpenVINO). Both matrix dimensions must be divisible by 128.
     :param FP4: A FP4 format with E2M1 values sharing group-level fp16 scale.
     :param NVFP4: A FP4 format with E2M1 values sharing group-level E4M3 scale and FP32 per weight scale.
         The size of group is 16.
@@ -105,6 +107,7 @@ class CompressWeightsMode(StrEnum):
     MXFP4 = "mxfp4"
     MXFP8_E4M3 = "mxfp8_e4m3"
     FP8_E4M3 = "fp8_e4m3"
+    FP8_E4M3_BLOCKWISE = "fp8_e4m3_blockwise"
     FP4 = "fp4"
     NVFP4 = "nvfp4"
     CODEBOOK = "codebook"

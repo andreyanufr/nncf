@@ -11,6 +11,7 @@
 
 
 from collections import defaultdict
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,12 +30,17 @@ from nncf.parameters import CompressionFormat
 from nncf.quantization import compress_weights
 from nncf.quantization.advanced_parameters import AdvancedCompressionParameters
 from nncf.quantization.algorithms.smooth_quant.torch_backend import SQMultiply
+from nncf.quantization.algorithms.weight_compression.algorithm import WeightCompression
+from nncf.quantization.algorithms.weight_compression.awq import AWQ
+from nncf.quantization.algorithms.weight_compression.scale_estimation import ScaleEstimation
+from nncf.quantization.algorithms.weight_compression.torch_backend import PTWeightCompressionAlgoBackend
 from nncf.scopes import Scope
 from nncf.tensor import Tensor
 from nncf.tensor import TensorDataType
 from nncf.torch.function_hook import get_hook_storage
 from nncf.torch.function_hook import wrap_model
 from nncf.torch.function_hook.nncf_graph.nncf_graph_builder import GraphModelWrapper
+from nncf.torch.graph.operator_metatypes import PTGroupedMatMulMetatype
 from nncf.torch.quantization.layers import BaseWeightsDecompressor
 from nncf.torch.quantization.layers import INT4AsymmetricWeightsDecompressor
 from nncf.torch.quantization.layers import INT4SymmetricWeightsDecompressor
@@ -433,20 +439,87 @@ def test_compress_weights_grouped_matmul(mode, transposed_weight):
     assert n_compressed_weights == 1
 
 
+class GroupedMatMulWithActivation(GroupedMatMulModel):
+    def forward(self, x, offsets=None):
+        weight = self.weight.transpose(-2, -1) if self.transposed_weight else self.weight
+        if x.ndim == 3:
+            return torch._grouped_mm(F.silu(x), weight)
+        return torch._grouped_mm(F.silu(x), weight, offs=self.offs if offsets is None else offsets)
+
+
 @pytest.mark.parametrize("algorithm", ("awq", "scale_estimation"))
-def test_raise_error_for_data_aware_grouped_matmul(algorithm):
+@pytest.mark.parametrize("transposed_weight", (False, True))
+@pytest.mark.parametrize("batched,dynamic_offsets", ((False, False), (False, True), (True, False)))
+def test_data_aware_grouped_matmul_statistics(mocker, algorithm, transposed_weight, batched, dynamic_offsets):
+    model = GroupedMatMulWithActivation(transposed_weight=transposed_weight)
+    input_shape = (model.NUM_GROUPS, *model.INPUT_SHAPE) if batched else model.INPUT_SHAPE
+    example_input = torch.arange(torch.Size(input_shape).numel(), dtype=model.INPUT_DTYPE).reshape(input_shape)
+    expected_means = [
+        F.silu(activation).mean(dim=1 if batched else 0) for activation in (example_input, example_input + 1)
+    ]
+    model_input = (example_input, model.offs) if dynamic_offsets else example_input
+    samples = (
+        [(example_input, model.offs), (example_input + 1, torch.tensor([1, model.NUM_TOKENS], dtype=torch.int32))]
+        if dynamic_offsets
+        else [example_input, example_input + 1]
+    )
+    wrapped_model = GraphModelWrapper(wrap_model(model), example_input=model_input)
+    collected_statistics = []
+    get_statistics = WeightCompression._get_statistics_for_weights_compression
+
+    def capture_statistics(*args, **kwargs):
+        statistics = get_statistics(*args, **kwargs)
+        collected_statistics.append(deepcopy(statistics))
+        return statistics
+
+    mocker.patch.object(
+        WeightCompression, "_get_statistics_for_weights_compression", autospec=True, side_effect=capture_statistics
+    )
+    algorithm_spy = (
+        mocker.spy(AWQ, "_data_aware_step")
+        if algorithm == "awq"
+        else mocker.spy(ScaleEstimation, "calculate_quantization_params")
+    )
+    compressed_model = compress_weights(
+        wrapped_model,
+        mode=CompressWeightsMode.INT4_SYM,
+        group_size=4,
+        all_layers=True,
+        dataset=nncf.Dataset(samples),
+        **{algorithm: True},
+    )
+
+    statistics = list(collected_statistics[0].values())
+    assert len(statistics) == 1
+    assert statistics[0].shape_values == [input_shape, input_shape]
+    for mean, expected_mean in zip(statistics[0].mean_values, expected_means):
+        torch.testing.assert_close(mean.data, expected_mean)
+    assert algorithm_spy.call_count == 1
+    assert any(isinstance(module, BaseWeightsDecompressor) for module in compressed_model.modules())
+    output = compressed_model(*model_input) if dynamic_offsets else compressed_model(model_input)
+    assert output.shape == (*input_shape[:-1], model.C_OUT)
+    assert torch.isfinite(output).all()
+
+
+def test_raise_error_for_grouped_matmul_gptq():
     model = GroupedMatMulModel()
     example_input = torch.ones(model.INPUT_SHAPE, dtype=model.INPUT_DTYPE)
     wrapped_model = GraphModelWrapper(wrap_model(model), example_input=example_input)
-    with pytest.raises(nncf.ParameterNotSupportedError, match="GroupedMatMul"):
+    with pytest.raises(nncf.ParameterNotSupportedError, match="gptq"):
         compress_weights(
             wrapped_model,
             mode=CompressWeightsMode.INT4_SYM,
             group_size=4,
             all_layers=True,
             dataset=nncf.Dataset([example_input]),
-            **{algorithm: True},
+            gptq=True,
         )
+
+
+def test_grouped_matmul_activation_port(mocker):
+    node = mocker.Mock(metatype=PTGroupedMatMulMetatype)
+    graph = mocker.Mock()
+    assert PTWeightCompressionAlgoBackend.get_activation_port_id(node, graph) == 0
 
 
 @pytest.mark.parametrize("mode", SUPPORTED_MODES)

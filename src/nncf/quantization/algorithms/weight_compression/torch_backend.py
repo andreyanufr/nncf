@@ -160,6 +160,9 @@ class PTWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
 
     @staticmethod
     def get_activation_port_id(node: NNCFNode, graph: NNCFGraph) -> int:
+        if node.metatype == PTGroupedMatMulMetatype:
+            return 0
+
         activation_ports = []
         for prev_node in graph.get_previous_nodes(node):
             if prev_node.metatype in CONST_NOOP_METATYPES:

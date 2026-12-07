@@ -98,7 +98,7 @@ def get_weight_compression_configuration(
     if backup_mode is None:
         if mode in [CompressWeightsMode.MXFP4, CompressWeightsMode.MXFP8_E4M3]:
             backup_mode = BackupMode.MXFP8_E4M3
-        elif mode in [CompressWeightsMode.FP4, CompressWeightsMode.FP8_E4M3]:
+        elif mode in [CompressWeightsMode.FP4, CompressWeightsMode.FP8_E4M3, CompressWeightsMode.FP8_E4M3_BLOCKWISE]:
             backup_mode = BackupMode.FP8_E4M3
         else:
             backup_mode = BackupMode.INT8_ASYM
@@ -1126,6 +1126,7 @@ class WeightCompression(Algorithm):
         is_last_layer_skipped = False
         n = len(nodes_to_compress)
         ignored_names = self.get_ignored_node_names(graph)
+        is_integer_mode = WeightCompressionConfig(mode=self._mode).is_integer
 
         for i, node in enumerate(nodes_to_compress):
             is_target_node = should_consider_scope(node.node_name, ignored_names)
@@ -1141,10 +1142,19 @@ class WeightCompression(Algorithm):
                 weight_shape = self._backend_entity.get_weight_shape(node, weight_port_id, graph)
                 reduction_axes = self._backend_entity.get_reduction_axes(node, weight_port_id, graph)
 
+                is_undersized_mx_weight = self._mode in (
+                    CompressWeightsMode.MXFP4,
+                    CompressWeightsMode.MXFP8_E4M3,
+                ) and any(dim < self._group_size for dim in weight_shape)
+                is_rotary_embedding = "rotary" in node.node_name.lower()
+
                 wc_config = None
                 if (
                     is_target_node
                     and weight_name not in ignored_names
+                    and not is_undersized_mx_weight
+                    and not is_rotary_embedding
+                    and not (not is_integer_mode and isinstance(reduction_axes, tuple) and len(reduction_axes) > 1)
                     and self.is_weight_compression_supported(weight_dtype, self._mode)
                 ):
                     if (
@@ -1166,7 +1176,10 @@ class WeightCompression(Algorithm):
 
                     model_backend = get_backend(model)
                     if model_backend == BackendType.TORCH and (
-                        self._data_aware_compression or self._data_aware_mixed_precision
+                        self._gptq
+                        or self._lora_correction
+                        or self._codebook_estimation
+                        or self._data_aware_mixed_precision
                     ):
                         from nncf.torch.graph.operator_metatypes import PTGroupedMatMulMetatype
 

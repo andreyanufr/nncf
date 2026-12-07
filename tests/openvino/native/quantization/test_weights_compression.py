@@ -1287,6 +1287,33 @@ def test_call_gptq_with_dataset_scale_estimation_neg_group_size(mode):
     compress_weights(model, mode=mode, ratio=1.0, group_size=-1, dataset=dataset, gptq=True, scale_estimation=True)
 
 
+def test_blockwise_fp8_tiles() -> None:
+    maxima = np.array([[0, -448], [896, -1792]], dtype=np.float32)
+    weights = np.kron(maxima, np.ones((128, 128), dtype=np.float32))
+    inputs = opset.parameter([2, 256], np.float32)
+    model = ov.Model([opset.matmul(inputs, opset.constant(weights), False, False)], [inputs])
+    model = compress_weights(model, mode=CompressWeightsMode.FP8_E4M3_BLOCKWISE, all_layers=True)
+
+    constants = {op.get_element_type(): op for op in model.get_ops() if op.get_type_name() == "Constant"}
+    assert tuple(constants[ov.Type.f8e4m3].shape) == (2, 128, 2, 128)
+    scales = constants[ov.Type.f16].get_data()
+    assert scales.shape == (2, 1, 2, 1)
+    assert scales[0, 0, 0, 0] > 0
+    np.testing.assert_array_equal(scales.reshape(-1)[1:], [1, 2, 4])
+
+    samples = np.eye(256, dtype=np.float32)[[0, 128]]
+    actual = ov.Core().compile_model(model, "CPU")([samples])[0]
+    np.testing.assert_array_equal(actual, samples @ weights)
+
+
+def test_blockwise_fp8_rejects_partial_tile() -> None:
+    inputs = opset.parameter([1, 128], np.float32)
+    weights = opset.constant(np.ones((128, 129), dtype=np.float32))
+    model = ov.Model([opset.matmul(inputs, weights, False, False)], [inputs])
+    with pytest.raises(nncf.InvalidGroupSizeError, match="128x128"):
+        compress_weights(model, mode=CompressWeightsMode.FP8_E4M3_BLOCKWISE, all_layers=True)
+
+
 @pytest.mark.parametrize(
     ("sensitivity_metric", "all_layers", "ratio", "ref_ids", "group_size"),
     (

@@ -451,6 +451,7 @@ def compress_weights(
         MXFP8_E4M3 - is MX-compliant FP8 format with E4M3 values sharing a group-level E8M0 scale.
             The size of group is 32.
         FP8_E4M3 - is FP8 format with E4M3 values sharing a group-level FP16 scale.
+        FP8_E4M3_BLOCKWISE - is OpenVINO FP8 E4M3 with one FP16 scale per 128x128 matrix tile.
         FP4 - is FP4 format with E2M1 values sharing a group-level FP16 scale.
         NVFP4 - is FP4 format with E2M1 values sharing group-level E4M3 scale and FP32 per weight scale.
         The size of group is 16.
@@ -514,6 +515,9 @@ def compress_weights(
     # Validate the scoped configs here since we access the mode in the next line.
     validate_scoped_configs(scoped_configs, advanced_parameters)
     selected_modes = {mode} | {scoped_config.mode for scoped_config in scoped_configs or []}
+    if CompressWeightsMode.FP8_E4M3_BLOCKWISE in selected_modes and backend != BackendType.OPENVINO:
+        msg = "Blockwise FP8 E4M3 weight compression is only supported by the OpenVINO backend."
+        raise nncf.ParameterNotSupportedError(msg)
 
     int8_group_sizes = [group_size] if mode in INT8_MODES else []
     int8_group_sizes += [sc.group_size for sc in (scoped_configs or []) if sc.mode in INT8_MODES]
@@ -628,6 +632,7 @@ def compress_weights(
 
         if any((awq, scale_estimation, gptq, lora_correction)):
             not_supported_modes = {
+                CompressWeightsMode.FP8_E4M3_BLOCKWISE,
                 CompressWeightsMode.MXFP4,
                 CompressWeightsMode.MXFP8_E4M3,
                 CompressWeightsMode.FP8_E4M3,

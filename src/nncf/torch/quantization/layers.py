@@ -1439,7 +1439,7 @@ class SQMultiply(torch.nn.Module, StatefulModuleInterface):
         self._scale_value.data = value
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.mul(x, self._scale_value)
+        return torch.mul(x, self._scale_value).to(dtype=x.dtype)
 
     def get_config(self) -> dict[str, Any]:
         return {self.SCALE_SHAPE_KEY: list(self._scale_value.shape)}

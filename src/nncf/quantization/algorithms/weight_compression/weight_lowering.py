@@ -212,7 +212,14 @@ def _do_float_quantization_single_scale(
     """
     assert not config.is_integer
 
-    if config.group_size != -1 and reduction_axes is not None:
+    if config.mode == CompressWeightsMode.FP8_E4M3_BLOCKWISE:
+        if len(weight.shape) < 2 or any(dim % 128 for dim in weight.shape[-2:]):
+            msg = f"128x128 blockwise FP8 requires matrix dimensions divisible by 128, got {weight.shape}."
+            raise InvalidGroupSizeError(msg)
+        rows, columns = weight.shape[-2:]
+        weight = weight.reshape((*weight.shape[:-2], rows // 128, 128, columns // 128, 128))
+        reduction_axes = (len(weight.shape) - 3, len(weight.shape) - 1)
+    elif config.group_size != -1 and reduction_axes is not None:
         # weights are reshaped: [a1, r, a2] -> [a1, r//gs, gs, a2]
         weight, reduction_axes = reshape_weight_for_grouped_quantization(weight, reduction_axes, config.group_size)
 
@@ -231,6 +238,8 @@ def _do_float_quantization_single_scale(
     scale = precomputed_scale
     if scale is None:
         scale = calculate_float_quantization_params(weight, reduction_axes, config)
+    if config.mode == CompressWeightsMode.FP8_E4M3_BLOCKWISE:
+        scale = scale.astype(TensorDataType.float16)
     norm_weight = _calculate_normalized_weight(weight, scale)
     if config.is_codebook:
         indexes = _calculate_codebook_indexes(norm_weight, quantiles=config.codebook_values.as_numpy_tensor())

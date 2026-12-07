@@ -25,6 +25,7 @@ from nncf.tensor.definitions import TensorDataType
 INT8_MODES = [CompressWeightsMode.INT8_ASYM, CompressWeightsMode.INT8_SYM]
 NON_INT8_MODES = [mode for mode in CompressWeightsMode if mode not in INT8_MODES]
 FIXED_GROUP_SIZE_MODES = {
+    CompressWeightsMode.FP8_E4M3_BLOCKWISE: 128,
     CompressWeightsMode.MXFP4: 32,
     CompressWeightsMode.MXFP8_E4M3: 32,
     CompressWeightsMode.NVFP4: 16,
@@ -100,6 +101,7 @@ class WeightCompressionConfig:
             CompressWeightsMode.MXFP4: 4,
             CompressWeightsMode.NVFP4: 4,
             CompressWeightsMode.FP8_E4M3: 8,
+            CompressWeightsMode.FP8_E4M3_BLOCKWISE: 8,
             CompressWeightsMode.MXFP8_E4M3: 8,
             CompressWeightsMode.INT3_SYM: 3,
             CompressWeightsMode.INT2_SYM: 2,
@@ -125,6 +127,7 @@ class WeightCompressionConfig:
             CompressWeightsMode.MXFP4,
             CompressWeightsMode.MXFP8_E4M3,
             CompressWeightsMode.FP8_E4M3,
+            CompressWeightsMode.FP8_E4M3_BLOCKWISE,
             CompressWeightsMode.FP4,
             CompressWeightsMode.NVFP4,
             CompressWeightsMode.CODEBOOK,
@@ -170,6 +173,7 @@ class WeightCompressionConfig:
             CompressWeightsMode.MXFP4: TensorDataType.f4e2m1,
             CompressWeightsMode.NVFP4: TensorDataType.f4e2m1,
             CompressWeightsMode.FP8_E4M3: TensorDataType.f8e4m3,
+            CompressWeightsMode.FP8_E4M3_BLOCKWISE: TensorDataType.f8e4m3,
             CompressWeightsMode.MXFP8_E4M3: TensorDataType.f8e4m3,
         }
         return dtype_per_mode[self.mode]

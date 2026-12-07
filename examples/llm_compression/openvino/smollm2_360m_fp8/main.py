@@ -63,8 +63,8 @@ def generate_answers(questions, model, tokenizer, max_new_tokens=50):
 
 
 def main():
-    MODEL_ID = "HuggingFaceTB/SmolLM2-360M-Instruct"
-    OUTPUT_DIR = "smollm2_360m_compressed"
+    MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
+    OUTPUT_DIR = "qwen2_5_0_5b_layerwise_fp8"
 
     dataset = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
     # Filtering to remove empty samples from the dataset
