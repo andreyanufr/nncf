@@ -8,11 +8,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Any
+import importlib
+import os
+from functools import lru_cache
+from typing import Any, Callable
 
 import torch
 from torch.overrides import handle_torch_function
 from torch.overrides import has_torch_function_unary
+from torch.utils.checkpoint import checkpoint
 
 from nncf.common.logging import nncf_logger
 from nncf.errors import ValidationError
@@ -131,9 +135,7 @@ class QuantizeSymmetricTorch(torch.autograd.Function):
 
         output = RQ.Quantize_forward(input_.type(torch.float32), input_low, input_range, levels)
 
-        ctx.save_for_backward(input_, input_low, input_range)
-        ctx.level_low = level_low
-        ctx.level_high = level_high
+        ctx.save_for_backward(input_, scale, input_low, input_range)
         ctx.levels = levels
 
         output = output.reshape(original_shape)
@@ -141,21 +143,14 @@ class QuantizeSymmetricTorch(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        input_, input_low, input_range = ctx.saved_tensors
-        levels = ctx.levels
-        level_low = ctx.level_low
-        level_high = ctx.level_high
-
-        input_shape = input_.shape
+        input_, scale, input_low, input_range = ctx.saved_tensors
         orig_shape = grad_output.shape
-        grad_output = grad_output.reshape(input_shape)
-
-        grad_input, _, grad_scale = RQ.Quantize_backward(
-            grad_output, input_, input_low, input_range, levels, level_low, level_high
-        )
-
-        grad_input = grad_input.reshape(orig_shape)
-        grad_scale = grad_scale.float()
+        grad_output = grad_output.reshape(input_.shape)
+        inside = (input_ >= input_low) & (input_ <= input_low + input_range)
+        grad_input = (grad_output * inside).reshape(orig_shape)
+        output = RQ.Quantize_forward(input_.float(), input_low, input_range, ctx.levels)
+        scale_derivative = (output - torch.where(inside, input_, 0)) / scale
+        grad_scale = (grad_output * scale_derivative).sum_to_size(scale.shape)
         # input, input_shape, scale, level_low, level_high, levels
         return grad_input, None, grad_scale, None, None, None
 
@@ -316,6 +311,40 @@ def asymmetric_quantize_lora(
     )
 
 
+def _symmetric_quantize_lora_impl(
+    input_: torch.Tensor,
+    input_shape: tuple[int, ...],
+    lora_a: torch.Tensor,
+    lora_b: torch.Tensor,
+    scale: torch.Tensor,
+    level_low: int,
+    level_high: int,
+    levels: int,
+    eps: float,
+) -> torch.Tensor:
+    scale_safe = torch.where(torch.abs(scale) < eps, eps, scale)
+    adapted_input = (input_ + lora_b @ lora_a).type(input_.dtype)
+    return QuantizeSymmetricTorch.apply(adapted_input, input_shape, scale_safe, level_low, level_high, levels)
+
+
+def _lora_optimization_enabled(name: str) -> bool:
+    value = os.environ.get(name, "0")
+    if value not in ("0", "1"):
+        msg = f"{name} must be '0' or '1', got {value!r}."
+        raise ValidationError(msg)
+    return value == "1"
+
+
+@lru_cache(maxsize=1)
+def _triton_symmetric_quantize_lora() -> Callable[..., torch.Tensor]:
+    try:
+        module = importlib.import_module("nncf.torch.quantization.lora_triton")
+    except ImportError as error:
+        msg = "NNCF_SYMMETRIC_LORA_TRITON=1 requires Triton. Install a Triton version compatible with PyTorch."
+        raise RuntimeError(msg) from error
+    return module.symmetric_quantize_lora_triton
+
+
 def symmetric_quantize_lora(input_, input_shape, A, B, scale, level_low, level_high, levels, eps, skip: bool = False):
     if has_torch_function_unary(input_):
         return handle_torch_function(
@@ -334,16 +363,18 @@ def symmetric_quantize_lora(input_, input_shape, A, B, scale, level_low, level_h
         )
     if skip:
         return input_
-    scale_safe = torch.where(torch.abs(scale) < eps, eps, scale)
-    input_ = (input_ + B @ A).type(input_.dtype)  # input(float16) + lora(bfloat16) = float32, need a cast to float16
-    return QuantizeSymmetricTorch.apply(
-        input_,
-        input_shape,
-        scale_safe,
-        level_low,
-        level_high,
-        levels,
-    )
+    memory_efficient = _lora_optimization_enabled("NNCF_SYMMETRIC_LORA_MEMORY_EFFICIENT")
+    triton_enabled = _lora_optimization_enabled("NNCF_SYMMETRIC_LORA_TRITON")
+    quantize = _symmetric_quantize_lora_impl
+    if triton_enabled:
+        if not input_.is_cuda:
+            msg = "NNCF_SYMMETRIC_LORA_TRITON=1 requires CUDA tensors."
+            raise RuntimeError(msg)
+        quantize = _triton_symmetric_quantize_lora()
+    args = (input_, tuple(input_shape), A, B, scale, level_low, level_high, levels, eps)
+    if memory_efficient and torch.is_grad_enabled():
+        return checkpoint(quantize, *args, use_reentrant=False, preserve_rng_state=False)
+    return quantize(*args)
 
 
 class TuneRange(torch.autograd.Function):
