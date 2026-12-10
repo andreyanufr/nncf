@@ -37,6 +37,7 @@ from transformers import AutoTokenizer
 
 import nncf
 from nncf.common.logging.track_progress import track
+from nncf.common.utils.helpers import set_env_variable
 from nncf.data.dataset import Dataset
 from nncf.parameters import CompressionFormat
 from nncf.parameters import CompressWeightsMode
@@ -132,7 +133,7 @@ def get_pile_10k(num_samples: int, seqlen: int, tokenizer: Any, device: torch.de
 
 
 @torch.no_grad()
-def calc_hiddens(model: nn.Module, dataloader: list[Tensor]) -> list[Tensor]:
+def calc_hiddens(model: nn.Module, dataloader: list[Tensor], batch_size: int = 8) -> list[Tensor]:
     """
     Calculate the hidden states for each input in the dataloader using the given model.
 
@@ -141,9 +142,10 @@ def calc_hiddens(model: nn.Module, dataloader: list[Tensor]) -> list[Tensor]:
     :return: A list of hidden states for each input in the dataloader.
     """
     orig_hiddens = []
-    for data in track(dataloader, description="Calculating original hiddens"):
-        model_input = get_model_input(data)
-        orig_hiddens.append(model.model(**model_input).last_hidden_state.cpu())
+    for i in track(range(0, len(dataloader), batch_size), description="Calculating original hiddens"):
+        batch = dataloader[i : i + batch_size]
+        model_input = get_model_input(torch.cat(batch, dim=0))
+        orig_hiddens.extend(model.model(**model_input).last_hidden_state.cpu())
     torch.cuda.empty_cache()
     return orig_hiddens
 
@@ -284,6 +286,22 @@ def load_checkpoint(model: nn.Module, ckpt_file: Path) -> nn.Module:
     return model
 
 
+def _load_training_model(pretrained: str, torch_dtype: torch.dtype, device_map: str) -> nn.Module:
+    config = AutoConfig.from_pretrained(pretrained)
+    loader = AutoModelForMultimodalLM if config.model_type == "muse_glimmer" else AutoModelForCausalLM
+    return loader.from_pretrained(pretrained, config=config, torch_dtype=torch_dtype, device_map=device_map)
+
+
+def _teacher_logits(model: nn.Module, hidden_states: Tensor) -> Tensor:
+    logits = model.lm_head(hidden_states)
+    config = model.config
+    if config.model_type == "muse_glimmer":
+        config = config.text_config
+        logits = logits * config.output_multiplier
+    softcap = getattr(config, "final_logit_softcapping", None)
+    return logits if softcap is None else torch.tanh(logits / softcap) * softcap
+
+
 def extract_causal_lm_from_visual(model: nn.Module) -> nn.Module:
     """
     Extracts the causal language model part from a visual model.
@@ -308,6 +326,7 @@ def extract_causal_lm_from_visual(model: nn.Module) -> nn.Module:
 
 
 @torch.no_grad()
+@set_env_variable("NNCF_SYMMETRIC_LORA_TRITON", "0")
 def export_to_openvino(
     pretrained: str,
     ckpt_file: Path,
@@ -328,7 +347,7 @@ def export_to_openvino(
 
     if is_visual:
         model = AutoModelForMultimodalLM.from_pretrained(pretrained, device_map="cpu", torch_dtype=torch.float32)
-        if "gemma" in config.model_type.lower():
+        if "gemma" in config.model_type.lower() or config.model_type == "muse_glimmer":
             model = load_checkpoint(model, ckpt_file)
             nncf.strip(model, do_copy=False, strip_format=StripFormat.RP)
         else:
@@ -372,6 +391,7 @@ def export_to_openvino(
 
 
 @torch.no_grad()
+@set_env_variable("NNCF_SYMMETRIC_LORA_TRITON", "0")
 def export_to_dequantized_torch(pretrained: str, ckpt_file: Path, pt_dir: Path):
     """
     Replace the quantized weights of the model with dequantized weights and save it to the specified directory.
@@ -382,7 +402,7 @@ def export_to_dequantized_torch(pretrained: str, ckpt_file: Path, pt_dir: Path):
     :return: None. The dequantized model is saved to the specified directory.
     """
     tokenizer = AutoTokenizer.from_pretrained(pretrained)
-    model_to_eval = AutoModelForCausalLM.from_pretrained(pretrained, torch_dtype=torch.float32, device_map="cpu")
+    model_to_eval = _load_training_model(pretrained, torch_dtype=torch.float32, device_map="cpu")
     model_to_eval = load_checkpoint(model_to_eval, ckpt_file)
     model_to_eval = nncf.strip(model_to_eval, do_copy=False, strip_format=StripFormat.IN_PLACE)
     model_to_eval.save_pretrained(pt_dir)
@@ -771,13 +791,7 @@ def run_training(
             # Compute distillation loss between logits of the original model and the model with FQ + LoRA.
             inputs = form_batch(train_loader, model_input=True)
             with torch.no_grad():
-                targets = model.lm_head(form_batch(orig_hiddens, model_input=False))
-                if hasattr(model.config, "final_logit_softcapping"):  # Gemma has post-processing after lm_head
-                    fls = model.config.final_logit_softcapping
-                    if fls is not None:
-                        targets = targets / fls
-                        targets = torch.tanh(targets)
-                        targets = targets * fls
+                targets = _teacher_logits(model, form_batch(orig_hiddens, model_input=False))
             with torch.autocast(device_type=device, dtype=torch_dtype):
                 outputs = model(**inputs).logits
             loss = kl_div(outputs, targets.to(dtype=torch_dtype, device=device))
@@ -858,7 +872,7 @@ def main(argv) -> float:
     tb = SummaryWriter(tensorboard_dir, "QAT with absorbable LoRA")
 
     # Load original model and tokenizer.
-    model = AutoModelForCausalLM.from_pretrained(args.pretrained, torch_dtype=torch_dtype, device_map="auto")
+    model = _load_training_model(args.pretrained, torch_dtype=torch_dtype, device_map="auto")
     tokenizer = AutoTokenizer.from_pretrained(args.pretrained)
 
     # Prepare training and calibration data
@@ -885,7 +899,7 @@ def main(argv) -> float:
     orig_hiddens = None
     if not is_ptq:
         # Pre-compute hiddens of teacher model for distillation loss.
-        orig_hiddens = calc_hiddens(model, train_loader)
+        orig_hiddens = calc_hiddens(model, train_loader, batch_size=args.microbatch_size)
 
     save_model_state = not args.basic_init or args.equalize_mlp
     # Create or load model to tune with Fake Quantizers and absorbable LoRA adapters.
