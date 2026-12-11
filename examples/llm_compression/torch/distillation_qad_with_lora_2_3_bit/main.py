@@ -145,7 +145,7 @@ def calc_hiddens(model: nn.Module, dataloader: list[Tensor], batch_size: int = 8
     for i in track(range(0, len(dataloader), batch_size), description="Calculating original hiddens"):
         batch = dataloader[i : i + batch_size]
         model_input = get_model_input(torch.cat(batch, dim=0))
-        orig_hiddens.extend(model.model(**model_input).last_hidden_state.cpu())
+        orig_hiddens.extend(model.model(**model_input).last_hidden_state.cpu().split(1, dim=0))
     torch.cuda.empty_cache()
     return orig_hiddens
 
@@ -298,6 +298,10 @@ def _teacher_logits(model: nn.Module, hidden_states: Tensor) -> Tensor:
     if config.model_type == "muse_glimmer":
         config = config.text_config
         logits = logits * config.output_multiplier
+
+    if "gemma" in config.model_type:
+        config = config.text_config
+
     softcap = getattr(config, "final_logit_softcapping", None)
     return logits if softcap is None else torch.tanh(logits / softcap) * softcap
 
